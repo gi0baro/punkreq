@@ -17,6 +17,32 @@ OTHER_ORIGIN = Origin("https", "other.org", 443)
 THIRD_ORIGIN = Origin("https", "third.dev", 443)
 
 
+class DrainingConnection(FakeConnection):
+    """A shared connection whose `closed` the test sets, as httpunk does on a
+    GOAWAY: `exited` then tells whether the pool closed it."""
+
+    def __init__(self):
+        super().__init__(multiplexed=True)
+        self.exited = False
+        self.fail_ready = False  # the GOAWAY lands while a request waits for a stream slot
+        self.exit_gate = None  # an event holding the close open
+
+    async def ready(self):
+        if self.fail_ready:
+            self.closed = True
+            raise RuntimeError("GOAWAY")
+
+    async def __aexit__(self, exc_type, exc_value, exc_tb):
+        if self.exit_gate is not None:
+            await self.exit_gate.wait()
+        self.exited = True
+        return False
+
+
+async def dial_draining(origin):
+    return DrainingConnection()
+
+
 def stepping_pool(connector, **limits):
     """A pool whose clock strictly increases per call, for eviction-order tests."""
     return ConnectionPool(connector, backend=SteppingBackend(Backend.asyncio.create()), limits=Limits(**limits))
@@ -134,6 +160,7 @@ async def test_h2_dead_shared_connection_redialed(make_pool):
     connector = FakeConnector(multiplexed=True)
     pool = make_pool(connector)
     conn, _, _ = await pool.acquire(ORIGIN)
+    await pool.release(ORIGIN, conn)
     conn.closed = True
     conn2, _, _ = await pool.acquire(ORIGIN)
     assert conn2 is not conn
@@ -174,12 +201,12 @@ async def test_h2_shared_lease_bookkeeping(make_pool):
     again, _, _ = await pool.acquire(ORIGIN)  # checkout: second
     assert again is conn
     host = pool._hosts[ORIGIN]
-    assert host.shared_leases == 2
+    assert host.shared.leases == 2
     await pool.release(ORIGIN, conn)
-    assert host.shared_leases == 1
+    assert host.shared.leases == 1
     await pool.release(ORIGIN, conn)
-    assert host.shared_leases == 0
-    assert host.shared_idle_since > 0.0
+    assert host.shared.leases == 0
+    assert host.shared.idle_since > 0.0
     await pool.close()
 
 
@@ -205,24 +232,86 @@ async def test_h2_ready_failure_gives_back_lease_and_redials(make_pool):
     assert conn2 is not conn
     assert conn.closed
     assert pool.connection_count == 1
-    assert pool._hosts[ORIGIN].shared_leases == 1  # the fresh install's lease
+    assert pool._hosts[ORIGIN].shared.leases == 1  # the fresh install's lease
     await pool.release(ORIGIN, conn2)
     await pool.close()
 
 
-async def test_h2_late_release_of_replaced_shared_is_noop(make_pool):
-    pool = make_pool(FakeConnector(multiplexed=True))
+async def test_h2_closed_shared_stays_open_until_its_last_release(make_pool):
+    pool = make_pool(dial_draining)
     old, _, _ = await pool.acquire(ORIGIN)
-    old.closed = True  # dies with its lease still out
-    new, _, _ = await pool.acquire(ORIGIN)  # checkout evicts + redials
+    await pool.acquire(ORIGIN)  # a second stream on it
+    old.closed = True  # GOAWAY: both streams are still being served
+    new, _, _ = await pool.acquire(ORIGIN)  # checkout ditches + redials
     assert new is not old
-    count = pool.connection_count
-    leases = pool._hosts[ORIGIN].shared_leases
-    await pool.release(ORIGIN, old)  # late release for the evicted conn
-    assert pool.connection_count == count  # identity guard: no double decrement
-    assert pool._hosts[ORIGIN].shared_leases == leases
+    assert pool.connection_count == 2
+    await pool.release(ORIGIN, old)
+    await asyncio.sleep(0)
+    assert not old.exited
+    assert pool.connection_count == 2
+    await pool.release(ORIGIN, old)
+    assert pool.connection_count == 1
+    await asyncio.sleep(0)  # the close runs in the background
+    assert old.exited
     await pool.release(ORIGIN, new)
     await pool.close()
+
+
+async def test_h2_ready_failure_leaves_leased_shared_open(make_pool):
+    pool = make_pool(dial_draining)
+    conn, _, _ = await pool.acquire(ORIGIN)  # a stream in flight
+    conn.fail_ready = True
+    new, _, _ = await pool.acquire(ORIGIN)  # ready() fails: ditch + redial
+    assert new is not conn
+    await asyncio.sleep(0)  # a close wrongly handed to the background would run now
+    assert not conn.exited
+    assert pool.connection_count == 2
+    await pool.release(ORIGIN, conn)
+    assert pool.connection_count == 1
+    await asyncio.sleep(0)
+    assert conn.exited
+    await pool.release(ORIGIN, new)
+    await pool.close()
+
+
+async def test_h2_second_connection_of_an_origin_serves_only_its_dialer(make_pool):
+    conns = iter([FakeConnection(), DrainingConnection(), DrainingConnection()])
+
+    async def connector(origin):
+        await asyncio.sleep(0)  # lets the two dials below overlap
+        return next(conns)
+
+    pool = make_pool(connector)
+    await pool.acquire(ORIGIN)  # the origin is known as h1: it dials in parallel
+    (first, _, _), (second, _, _) = await asyncio.gather(pool.acquire(ORIGIN), pool.acquire(ORIGIN))
+    assert first is not second  # both negotiated h2
+    assert pool.connection_count == 3
+    await pool.release(ORIGIN, second)
+    assert pool.connection_count == 2
+    await asyncio.sleep(0)
+    assert second.exited
+    again, _, _ = await pool.acquire(ORIGIN)
+    assert again is first
+    await pool.close()
+    assert first.exited
+
+
+async def test_close_closes_draining_and_waits_for_background_close(make_pool):
+    pool = make_pool(dial_draining)
+    first, _, _ = await pool.acquire(ORIGIN)
+    first.closed = True
+    second, _, _ = await pool.acquire(ORIGIN)
+    second.closed = True
+    await pool.acquire(ORIGIN)  # `first` and `second` are draining now
+    first.exit_gate = asyncio.Event()
+    await pool.release(ORIGIN, first)  # its close starts, and stays open
+    task = asyncio.ensure_future(pool.close())
+    await asyncio.sleep(0)
+    assert second.exited
+    assert not task.done()
+    first.exit_gate.set()
+    await asyncio.wait_for(task, 1.0)
+    assert first.exited
 
 
 # ----- per-origin host entries -----
@@ -264,6 +353,7 @@ async def test_host_entry_pruned_when_h2_redial_fails(make_pool):
     connector = FakeConnector(multiplexed=True)
     pool = make_pool(connector)
     conn, _, _ = await pool.acquire(ORIGIN)
+    await pool.release(ORIGIN, conn)
     conn.closed = True
     connector.fail = 1
     with pytest.raises(punkreq.ConnectError):
@@ -497,6 +587,51 @@ async def test_capacity_leased_shared_h2_not_reclaimed(make_pool):
     with pytest.raises(punkreq.PoolTimeout):
         await pool.acquire(OTHER_ORIGIN, pool_timeout=0.02)
     await pool.release(ORIGIN, shared)
+    await pool.close()
+
+
+async def test_capacity_cancelled_ready_wakes_waiter(make_pool):
+    class Parked(FakeConnection):
+        def __init__(self):
+            super().__init__(multiplexed=True)
+            self.in_ready = asyncio.Event()
+
+        async def ready(self):
+            self.in_ready.set()
+            await asyncio.Event().wait()
+
+    async def connector(origin):
+        return Parked()
+
+    pool = make_pool(connector, max_connections=1)
+    conn, _, _ = await pool.acquire(ORIGIN)
+    parked = asyncio.ensure_future(pool.acquire(ORIGIN))  # waits for a stream slot
+    await conn.in_ready.wait()
+    waiter = asyncio.ensure_future(pool.acquire(OTHER_ORIGIN))  # waits for capacity
+    await asyncio.sleep(0)
+    await pool.release(ORIGIN, conn)
+    parked.cancel()  # gives back the last lease: the connection is reclaimable
+    with pytest.raises(asyncio.CancelledError):
+        await parked
+    other, _, _ = await asyncio.wait_for(waiter, 1.0)
+    assert conn.closed
+    await pool.release(OTHER_ORIGIN, other)
+    await pool.close()
+
+
+async def test_capacity_closed_leased_shared_keeps_its_slot(make_pool):
+    pool = make_pool(dial_draining, max_connections=1)
+    conn, _, _ = await pool.acquire(ORIGIN)  # a stream in flight
+    conn.closed = True
+    task = asyncio.ensure_future(pool.acquire(OTHER_ORIGIN))
+    await asyncio.sleep(0)
+    assert not task.done()  # the reclaim neither closed it nor took its slot
+    assert not conn.exited
+    await pool.release(ORIGIN, conn)
+    other, _, _ = await asyncio.wait_for(task, 1.0)
+    assert conn.exited
+    assert pool.connection_count == 1
+    await pool.release(OTHER_ORIGIN, other)
     await pool.close()
 
 

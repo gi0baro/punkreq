@@ -11,7 +11,9 @@ Concept mapping (hyper-util `client/pool/*.rs` ≡ `httpunk.util.pool` ≡ here)
   ≡ `_HostState.shared` + `.dialing` + `.mode`. Waiters re-attempt internally
   instead of surfacing `Canceled` — the same retry-by-calling-again
   semantics. A closed shared conn is ditched and redialed at checkout
-  (`Singled::poll_ready` reset, as httpunk's `Singleton` does).
+  (`Singled::poll_ready` reset, as httpunk's `Singleton` does), and closed
+  once the streams still checked out on it are released
+  (`_HostState.draining`): after a GOAWAY the peer is still serving them.
 * `Cache` (idle set, drop-returns-to-cache) ≡ `_HostState.idle` + `release()`.
   The park check (`discard or closed or busy`) matches httpunk's `_Lease`:
   `closed` mirrors `Cached::poll_ready`-sets-`is_closed` + `Drop` skipping
@@ -33,11 +35,12 @@ capacity). So when the cap is engaged, idle capacity is treated as
 reclaimable (`_reclaim_capacity_locked`: stale purge, then LRU across idle
 h1 conns and zero-lease shared h2 conns) and a request waits only while
 every counted connection is genuinely in flight. The h2 stream-lease
-bookkeeping (`shared_leases`) exists to write that retain predicate and to
+bookkeeping (`_Shared.leases`) exists to write that retain predicate, to
 apply `keepalive_expiry` to a shared connection, which expires only with no
-stream in flight: upstream's `Singleton` exposes no idleness, by design
-(RFC 9113 §9.1 — one h2 connection per host — is the `Singleton`'s own
-rationale)."""
+stream in flight, and to keep a ditched connection open (and counted) until
+its last stream is released: upstream's `Singleton` exposes no idleness, by
+design (RFC 9113 §9.1 — one h2 connection per host — is the `Singleton`'s
+own rationale)."""
 
 from __future__ import annotations
 
@@ -62,22 +65,32 @@ def _is_multiplexed(conn: typing.Any) -> bool:
     return isinstance(conn, H2Connection)
 
 
+class _Shared:
+    __slots__ = ("conn", "leases", "idle_since")
+
+    def __init__(self, conn, now):
+        self.conn = conn
+        # Streams checked out on `conn` (owner-side bookkeeping; httpunk's
+        # H2Connection exposes no idleness, matching upstream `Singleton`).
+        # The dialer holds the first one.
+        self.leases = 1
+        # LRU key and `keepalive_expiry` clock; meaningful only while leases == 0
+        self.idle_since = now
+
+
 class _HostState:
-    __slots__ = ("mode", "shared", "idle", "dialing", "leased", "shared_leases", "shared_idle_since")
+    __slots__ = ("mode", "shared", "draining", "idle", "dialing", "leased")
 
     def __init__(self) -> None:
         self.mode: str | None = None  # None (unknown) | "h1" | "h2"
-        self.shared: typing.Any = None  # the h2 connection
+        self.shared: typing.Any = None  # the `_Shared` new streams go to
+        # `_Shared`s ditched with streams still checked out, or dialed while the
+        # origin already had one: no new stream goes to them, each still counts
+        # as a connection, and its last release closes it
+        self.draining = []
         self.idle: list[tuple[typing.Any, float]] = []  # (h1 conn, idle_since); LIFO
         self.dialing: typing.Any = None  # event while a coalesced dial is in flight
         self.leased = 0  # h1 conns checked out exclusively
-        # Streams checked out on `shared` (owner-side bookkeeping; httpunk's
-        # H2Connection exposes no idleness, matching upstream `Singleton`).
-        # Guarded by identity everywhere it is touched (`shared is conn`), so a
-        # late release for an evicted/replaced connection is a no-op.
-        self.shared_leases = 0
-        # LRU key and `keepalive_expiry` clock; meaningful only while shared_leases == 0
-        self.shared_idle_since = 0.0
 
 
 class ConnectionPool:
@@ -103,6 +116,8 @@ class ConnectionPool:
         self._count = 0  # live connections (in use + idle + being dialed)
         self._waiters: list[typing.Any] = []  # events of acquirers waiting for capacity
         self._closed = False
+        self._closing = 0  # background closes still running (`_close_counted`)
+        self._closing_done = None  # event of a `close()` waiting for them
 
     @property
     def connection_count(self) -> int:
@@ -158,11 +173,7 @@ class ConnectionPool:
         connection — a genuinely dead connection surfaces via `conn.closed` at
         the next checkout."""
         if _is_multiplexed(conn):
-            idle = self._drop_shared_lease(origin, conn)
-            if idle or conn.closed:
-                # the connection became reclaimable (zero leases) or a slot is
-                # freeable at the next checkout — capacity waiters may proceed
-                self._wake_waiters()
+            self._drop_shared_lease(origin, conn)
             return
         to_close = []
         with self._lock:
@@ -191,7 +202,8 @@ class ConnectionPool:
             dialing = []
             for host in self._hosts.values():
                 if host.shared is not None:
-                    conns.append(host.shared)
+                    conns.append(host.shared.conn)
+                conns.extend(shared.conn for shared in host.draining)
                 conns.extend(conn for conn, _ in host.idle)
                 if host.dialing is not None:
                     dialing.append(host.dialing)
@@ -203,6 +215,14 @@ class ConnectionPool:
             event.set()
         for conn in conns:
             await self._close_conn(conn)
+        done = None
+        with self._lock:
+            if self._closing:
+                if self._closing_done is None:
+                    self._closing_done = self._backend.event()
+                done = self._closing_done
+        if done is not None:
+            await done.wait()
         self._wake_waiters()
 
     async def __aenter__(self) -> ConnectionPool:
@@ -225,15 +245,14 @@ class ConnectionPool:
             now = self._backend.monotonic()
             expiry = self._limits.keepalive_expiry
 
-            if host.shared is not None:
-                expired = host.shared_leases == 0 and expiry is not None and now - host.shared_idle_since >= expiry
-                if host.shared.closed or expired:
-                    stale.append(host.shared)
-                    self._count -= 1
-                    host.shared = None
+            shared = host.shared
+            if shared is not None:
+                expired = shared.leases == 0 and expiry is not None and now - shared.idle_since >= expiry
+                if shared.conn.closed or expired:
+                    self._retire_shared_locked(host, stale)
                 else:
-                    host.shared_leases += 1  # given back by release()/_h2_ready failure
-                    return "conn", (host.shared, False), stale
+                    shared.leases += 1  # given back by release()/_h2_ready failure
+                    return "conn", (shared.conn, False), stale
 
             while host.idle:
                 conn, since = host.idle.pop()
@@ -293,7 +312,9 @@ class ConnectionPool:
                 conn = dialed.pop() if dialed else None
             if conn is not None:
                 # the caller gave up: hand over closing
-                self._backend.spawn_detached(self._close_conn(conn))
+                with self._lock:
+                    self._closing += 1
+                self._backend.spawn_detached(self._close_counted(conn))
             self._abandon_dial(origin)
             raise
         return dialed.pop()
@@ -321,9 +342,13 @@ class ConnectionPool:
             event, host.dialing = host.dialing, None
             if _is_multiplexed(conn):
                 host.mode = "h2"
-                host.shared = conn
-                host.shared_leases = 1  # the dialer holds the first stream lease
-                host.shared_idle_since = self._backend.monotonic()
+                shared = _Shared(conn, self._backend.monotonic())
+                if host.shared is None:
+                    host.shared = shared
+                else:
+                    # parallel dials of an origin known as h1 that negotiated
+                    # h2: this one serves its dialer's request only
+                    host.draining.append(shared)
                 exclusive = False
             else:
                 host.mode = "h1"
@@ -335,7 +360,7 @@ class ConnectionPool:
 
     async def _h2_ready(self, origin: Origin, conn: typing.Any, deadline: float | None) -> bool:
         """Wait for a stream slot on the shared connection. False → the
-        connection is dead (evicted here); the caller should re-attempt."""
+        connection takes no more streams; the caller should re-attempt."""
         try:
             if deadline is None:
                 await conn.ready()
@@ -352,13 +377,14 @@ class ConnectionPool:
         except Exception:
             # ready() raises when the connection failed or the peer sent GOAWAY
             self._drop_shared_lease(origin, conn)
+            stale = []
             with self._lock:
                 host = self._hosts.get(origin)
-                if host is not None and host.shared is conn:
-                    host.shared = None
-                    self._count -= 1
+                if host is not None and host.shared is not None and host.shared.conn is conn:
+                    self._retire_shared_locked(host, stale)
                     self._prune_locked(origin)
-            await self._close_conn(conn)
+            if stale:
+                await self._close_conn(conn)
             self._wake_waiters()
             return False
         except BaseException:
@@ -384,21 +410,51 @@ class ConnectionPool:
                 if event in self._waiters:
                     self._waiters.remove(event)
 
-    def _drop_shared_lease(self, origin: Origin, conn: typing.Any) -> bool:
-        """Give back one stream lease on the origin's shared connection.
-        Identity-guarded: a late release for a connection that was evicted or
-        replaced is a no-op (its slot was already reclaimed when it left the
-        pool). Returns True when the lease count reached zero — the moment the
-        connection becomes reclaimable capacity (and its LRU key is stamped)."""
+    def _drop_shared_lease(self, origin: Origin, conn: typing.Any) -> None:
+        """Give back one stream lease on a shared connection of the origin.
+        When the lease count reaches zero, the origin's current connection
+        becomes reclaimable capacity (and its LRU key is stamped); a draining
+        one leaves the pool, frees its slot and is closed in the background, so
+        that no caller's cancellation can cut the close short. Either way
+        capacity waiters may proceed, and are woken here: no path giving a
+        lease back can forget them. A connection the pool does not hold (the
+        pool was closed) is a no-op."""
         with self._lock:
             host = self._hosts.get(origin)
-            if host is None or host.shared is not conn or host.shared_leases == 0:
-                return False
-            host.shared_leases -= 1
-            if host.shared_leases == 0:
-                host.shared_idle_since = self._backend.monotonic()
-                return True
+            if host is None:
+                return
+            shared = host.shared
+            draining = shared is None or shared.conn is not conn
+            if draining:
+                shared = next((entry for entry in host.draining if entry.conn is conn), None)
+            if shared is None or shared.leases == 0:
+                return
+            shared.leases -= 1
+            if shared.leases:
+                return
+            if draining:
+                host.draining.remove(shared)
+                self._count -= 1
+                self._prune_locked(origin)
+                self._closing += 1
+            else:
+                shared.idle_since = self._backend.monotonic()
+        if draining:
+            self._backend.spawn_detached(self._close_counted(conn))
+        self._wake_waiters()
+
+    def _retire_shared_locked(self, host, stale):
+        """Under the lock: take the origin's shared connection out of service.
+        With no stream checked out it lands in `stale` (closed by the caller)
+        and its slot is freed: returns True. Otherwise it drains: `closed`
+        also means the peer sent GOAWAY, and is still serving those streams."""
+        shared, host.shared = host.shared, None
+        if shared.leases:
+            host.draining.append(shared)
             return False
+        stale.append(shared.conn)
+        self._count -= 1
+        return True
 
     def _reclaim_capacity_locked(self, now: float, stale: list[typing.Any]) -> bool:
         """Under the lock, at capacity pressure: free a slot by culling idle
@@ -409,7 +465,8 @@ class ConnectionPool:
         Pass 1 purges everything stale — shared conns that are closed, or
         expired with no lease out, and idle h1 conns that are
         closed/busy/expired — freeing possibly several slots at
-        once (dead weight can serve no one). Only if nothing was stale does
+        once (dead weight can serve no one); a closed shared conn with leases
+        out drains instead, and frees none. Only if that freed no slot does
         pass 2 evict the single least-recently-used live entry, comparing idle
         h1 conns (parked-since) and zero-lease shared h2 conns (idle-since) on
         one LRU scale: protocol-blind, so which origin pays for capacity never
@@ -419,14 +476,11 @@ class ConnectionPool:
         expiry = self._limits.keepalive_expiry
         for origin in list(self._hosts):
             host = self._hosts[origin]
-            if host.shared is not None and (
-                host.shared.closed
-                or (host.shared_leases == 0 and expiry is not None and now - host.shared_idle_since >= expiry)
+            shared = host.shared
+            if shared is not None and (
+                shared.conn.closed or (shared.leases == 0 and expiry is not None and now - shared.idle_since >= expiry)
             ):
-                stale.append(host.shared)
-                host.shared = None
-                self._count -= 1
-                freed = True
+                freed |= self._retire_shared_locked(host, stale)
             if host.idle:
                 keep = []
                 for entry in host.idle:
@@ -448,10 +502,10 @@ class ConnectionPool:
                 best = (host.idle[0][1], origin, "idle")
             if (
                 host.shared is not None
-                and host.shared_leases == 0
-                and (best is None or host.shared_idle_since < best[0])
+                and host.shared.leases == 0
+                and (best is None or host.shared.idle_since < best[0])
             ):
-                best = (host.shared_idle_since, origin, "shared")
+                best = (host.shared.idle_since, origin, "shared")
         if best is None:
             return False
         _, origin, kind = best
@@ -459,7 +513,7 @@ class ConnectionPool:
         if kind == "idle":
             conn, _ = host.idle.pop(0)
         else:
-            conn, host.shared = host.shared, None
+            conn, host.shared = host.shared.conn, None
         stale.append(conn)
         self._count -= 1
         self._prune_locked(origin)
@@ -486,7 +540,14 @@ class ConnectionPool:
         """Under the lock: drop the origin's entry once nothing references it.
         Only the cached `mode` hint is lost; `setdefault` recreates on demand."""
         host = self._hosts.get(origin)
-        if host is not None and host.shared is None and not host.idle and host.dialing is None and host.leased == 0:
+        if (
+            host is not None
+            and host.shared is None
+            and not host.draining
+            and not host.idle
+            and host.dialing is None
+            and host.leased == 0
+        ):
             del self._hosts[origin]
 
     async def _close_all(self, conns: list[typing.Any]) -> None:
@@ -498,6 +559,21 @@ class ConnectionPool:
     async def _close_conn(self, conn: typing.Any) -> None:
         with contextlib.suppress(Exception):
             await conn.__aexit__(None, None, None)
+
+    async def _close_counted(self, conn):
+        """A close run as a detached task, for a connection whose caller cannot
+        wait for it. Whoever spawns it increments `_closing` first: `close()`
+        waits for the count to reach zero."""
+        try:
+            await self._close_conn(conn)
+        finally:
+            done = None
+            with self._lock:
+                self._closing -= 1
+                if self._closing == 0:
+                    done, self._closing_done = self._closing_done, None
+            if done is not None:
+                done.set()
 
     def _wake_waiters(self) -> None:
         with self._lock:

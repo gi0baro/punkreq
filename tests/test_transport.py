@@ -290,9 +290,9 @@ async def test_h2_lease_released_after_body_read(make_transport):
     async with pool:
         response = await transport.send(Request("GET", "http://example.com/a"))
         host = next(iter(pool._hosts.values()))
-        assert host.shared_leases == 1  # body not read yet
+        assert host.shared.leases == 1  # body not read yet
         assert await response.read() == b"ok"
-        assert host.shared_leases == 0
+        assert host.shared.leases == 0
         assert pool.connection_count == 1  # the conn itself stays pooled
 
 
@@ -303,7 +303,7 @@ async def test_h2_lease_released_on_early_close(make_transport):
         response = await transport.send(Request("GET", "http://example.com/a"))
         host = next(iter(pool._hosts.values()))
         await response.close()  # aborted body: lease back, conn NOT condemned
-        assert host.shared_leases == 0
+        assert host.shared.leases == 0
         assert not conns[0].closed
         assert pool.connection_count == 1
 
@@ -318,4 +318,4 @@ async def test_h2_lease_released_on_send_failure(make_transport):
         conns[0].fail_next = ValueError("broken framing")  # non-retryable
         with pytest.raises(LocalProtocolError):
             await transport.send(Request("GET", "http://example.com/b"))
-        assert host.shared_leases == 0
+        assert host.shared.leases == 0
